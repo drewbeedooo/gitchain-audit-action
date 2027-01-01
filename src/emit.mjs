@@ -5,9 +5,50 @@ import { appendFileSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 
 const JIRA_KEY_RE = /\b([A-Z][A-Z0-9_]+-\d+)\b/;
+const VALID_CI_STATUSES = new Set(['PASSED', 'FAILED', 'SKIPPED', 'UNKNOWN']);
+
+function utf16Compare(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Deterministic RFC 8785 JSON Canonicalization Scheme (JCS) serializer
+ * matching GitChain Audit Forge `src/core/canonicalJson.ts` byte-for-byte.
+ */
+export function canonicalizeJson(value) {
+  if (value === null) return 'null';
+  const t = typeof value;
+  if (t === 'boolean') return value ? 'true' : 'false';
+  if (t === 'number') {
+    if (!Number.isFinite(value)) throw new Error('Non-finite number in JCS');
+    return Object.is(value, -0) ? '0' : JSON.stringify(value);
+  }
+  if (t === 'string') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value
+      .map((el) =>
+        el === undefined || typeof el === 'function' || typeof el === 'symbol'
+          ? 'null'
+          : canonicalizeJson(el)
+      )
+      .join(',')}]`;
+  }
+  const keys = Object.keys(value).sort(utf16Compare);
+  const parts = [];
+  for (const k of keys) {
+    const v = value[k];
+    if (v === undefined || typeof v === 'function' || typeof v === 'symbol') continue;
+    parts.push(`${JSON.stringify(k)}:${canonicalizeJson(v)}`);
+  }
+  return `{${parts.join(',')}}`;
+}
 
 function sha256Hex(str) {
   return createHash('sha256').update(str, 'utf8').digest('hex');
+}
+
+export function computeScopeSealHash({ summary, description, rollbackPlan }) {
+  return sha256Hex(canonicalizeJson({ summary, description, rollbackPlan }));
 }
 
 function safeGit(args) {
@@ -33,16 +74,67 @@ export function signWebhookBody(secret, timestampSec, rawBody) {
   return { timestamp: ts, signature: `sha256=${sig}` };
 }
 
-async function fetchGitHubPrMetadata({ repository, commitSha, token }) {
+/**
+ * Resolves effective PR review status across ALL reviewers by tracking each
+ * reviewer's latest decisive state (`APPROVED`, `CHANGES_REQUESTED`, `DISMISSED`).
+ * Revokes prior approvals superseded by `CHANGES_REQUESTED` or `DISMISSED`.
+ */
+export function resolveEffectiveReview(reviews) {
+  if (!Array.isArray(reviews) || reviews.length === 0) {
+    return { reviewState: 'NONE', reviewerLogin: '', reviewerType: 'User', reviewedHeadSha: '', reviewedAtUtc: '' };
+  }
+  const decisive = reviews
+    .filter((r) => ['APPROVED', 'CHANGES_REQUESTED', 'DISMISSED'].includes(r.state) && r.submitted_at)
+    .sort((a, b) => Date.parse(a.submitted_at) - Date.parse(b.submitted_at));
+
+  const latestByReviewer = new Map();
+  for (const r of decisive) {
+    const login = String(r.user?.login ?? '').trim();
+    if (!login) continue;
+    latestByReviewer.set(login.toLowerCase(), r);
+  }
+
+  const states = [...latestByReviewer.values()];
+  const hasBlockingChangesRequested = states.some((r) => r.state === 'CHANGES_REQUESTED');
+  if (hasBlockingChangesRequested) {
+    const blocker = states
+      .filter((r) => r.state === 'CHANGES_REQUESTED')
+      .sort((a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at))[0];
+    return {
+      reviewState: 'CHANGES_REQUESTED',
+      reviewerLogin: String(blocker.user?.login ?? ''),
+      reviewerType: String(blocker.user?.type ?? 'User'),
+      reviewedHeadSha: String(blocker.commit_id ?? ''),
+      reviewedAtUtc: String(blocker.submitted_at ?? ''),
+    };
+  }
+
+  const approvals = states
+    .filter((r) => r.state === 'APPROVED')
+    .sort((a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at));
+  if (approvals.length === 0) {
+    return { reviewState: 'NONE', reviewerLogin: '', reviewerType: 'User', reviewedHeadSha: '', reviewedAtUtc: '' };
+  }
+  const best = approvals[0];
+  return {
+    reviewState: 'APPROVED',
+    reviewerLogin: String(best.user?.login ?? ''),
+    reviewerType: String(best.user?.type ?? 'User'),
+    reviewedHeadSha: String(best.commit_id ?? ''),
+    reviewedAtUtc: String(best.submitted_at ?? ''),
+  };
+}
+
+async function fetchGitHubPrMetadata({ repository, commitSha, token, fetchFn = fetch }) {
   if (!repository || !commitSha || !token) return null;
   const headers = {
     Accept: 'application/vnd.github+json',
     Authorization: `Bearer ${token}`,
     'X-GitHub-Api-Version': '2022-11-28',
-    'User-Agent': 'gitchain-audit-action/1.0.0',
+    'User-Agent': 'gitchain-audit-action/1.0.1',
   };
   try {
-    const prRes = await fetch(
+    const prRes = await fetchFn(
       `https://api.github.com/repos/${repository}/commits/${commitSha}/pulls`,
       { headers }
     );
@@ -51,21 +143,21 @@ async function fetchGitHubPrMetadata({ repository, commitSha, token }) {
     if (!Array.isArray(prs) || prs.length === 0) return null;
     const pr = prs.find((p) => p.merged_at) ?? prs[0];
 
-    let latestApproval = null;
-    const revRes = await fetch(
-      `https://api.github.com/repos/${repository}/pulls/${pr.number}/reviews`,
-      { headers }
-    );
-    if (revRes.ok) {
-      const reviews = await revRes.json();
-      if (Array.isArray(reviews)) {
-        const approvals = reviews
-          .filter((r) => r.state === 'APPROVED' && r.submitted_at)
-          .sort((a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at));
-        latestApproval = approvals[0] ?? null;
-      }
+    // Paginate reviews up to 10 pages (1,000 reviews) so no decisive review is missed.
+    const allReviews = [];
+    for (let page = 1; page <= 10; page++) {
+      const revRes = await fetchFn(
+        `https://api.github.com/repos/${repository}/pulls/${pr.number}/reviews?per_page=100&page=${page}`,
+        { headers }
+      );
+      if (!revRes.ok) break;
+      const chunk = await revRes.json();
+      if (!Array.isArray(chunk) || chunk.length === 0) break;
+      allReviews.push(...chunk);
+      if (chunk.length < 100) break;
     }
 
+    const effective = resolveEffectiveReview(allReviews);
     return {
       prNumber: Number(pr.number ?? 0),
       prTitle: String(pr.title ?? ''),
@@ -74,11 +166,7 @@ async function fetchGitHubPrMetadata({ repository, commitSha, token }) {
       prMergedAtUtc: String(pr.merged_at ?? new Date().toISOString()),
       authorLogin: String(pr.user?.login ?? 'unknown'),
       authorType: String(pr.user?.type ?? 'User'),
-      reviewerLogin: latestApproval ? String(latestApproval.user?.login ?? '') : '',
-      reviewerType: latestApproval ? String(latestApproval.user?.type ?? 'User') : '',
-      reviewState: latestApproval ? 'APPROVED' : 'NONE',
-      reviewedHeadSha: latestApproval ? String(latestApproval.commit_id ?? '') : '',
-      reviewedAtUtc: latestApproval ? String(latestApproval.submitted_at ?? '') : '',
+      ...effective,
     };
   } catch {
     return null;
@@ -93,10 +181,12 @@ export function buildCanonicalPayload({
   repoFullName,
   commitSha,
   gitTreeSha,
+  approvedPrTreeSha,
   parentShas,
   jiraIssueKey,
   rollbackPlan,
   artifactDigest,
+  ciStatus,
   deploymentId,
   deployerId,
   deployerName,
@@ -112,12 +202,15 @@ export function buildCanonicalPayload({
   const description = prMeta?.prTitle
     ? `Automated CI/CD evidence for PR #${prMeta.prNumber}: ${prMeta.prTitle}`
     : `Automated CI/CD evidence for commit ${commitSha}`;
-  const scopeSealHash = sha256Hex(`${summary}|${description}|${rollbackPlan}`);
+  const scopeSealHash = computeScopeSealHash({ summary, description, rollbackPlan });
   const issueNum = jiraIssueKey.includes('-') ? jiraIssueKey.split('-').pop() : '0';
   const mergedAt = prMeta?.prMergedAtUtc || nowIso;
   const resolvedAuthor = prMeta?.authorLogin || authorLogin || 'unknown';
   const authorClass = prMeta?.authorType === 'Bot' ? 'BOT' : 'HUMAN';
   const reviewerClass = prMeta?.reviewerType === 'Bot' ? 'BOT' : 'HUMAN';
+  const normalizedCi = VALID_CI_STATUSES.has(String(ciStatus || '').toUpperCase())
+    ? String(ciStatus).toUpperCase()
+    : 'PASSED';
 
   return {
     deliveryId,
@@ -151,7 +244,7 @@ export function buildCanonicalPayload({
         repoFullName,
         commitSha,
         gitTreeSha,
-        approvedPrTreeSha: gitTreeSha,
+        approvedPrTreeSha: approvedPrTreeSha || gitTreeSha,
         parentShas,
         cherryPickSourceSha: null,
         prNumber: prMeta?.prNumber ?? 0,
@@ -185,13 +278,22 @@ export function buildCanonicalPayload({
         deployedAtUtc: nowIso,
         hmacVerified: false,
         deliveryId,
+        ciStatus: normalizedCi,
       },
       emergencyPir: null,
     },
   };
 }
 
-export async function sendWithRetry({ url, secret, payload, fetchFn = fetch, nowFn = () => Date.now(), maxAttempts = 4, baseDelayMs = 1000 }) {
+export async function sendWithRetry({
+  url,
+  secret,
+  payload,
+  fetchFn = fetch,
+  nowFn = () => Date.now(),
+  maxAttempts = 4,
+  baseDelayMs = 1000,
+}) {
   const rawBody = JSON.stringify(payload);
   let lastStatus = 0;
   let lastBody = '';
@@ -248,10 +350,8 @@ async function main() {
     process.env.BUILD_SOURCEVERSION ||
     safeGit(['rev-parse', 'HEAD']) ||
     '0'.repeat(40);
-  const gitTreeSha =
-    process.env.TREE_SHA ||
-    safeGit(['rev-parse', 'HEAD^{tree}']) ||
-    commitSha;
+  const gitTreeSha = process.env.TREE_SHA || safeGit(['rev-parse', 'HEAD^{tree}']) || commitSha;
+  const approvedPrTreeSha = process.env.GITCHAIN_APPROVED_TREE_SHA || gitTreeSha;
   const parentLine = safeGit(['show', '-s', '--format=%P', 'HEAD']);
   const parentShas = parentLine ? parentLine.split(/\s+/).filter(Boolean) : [];
   const commitMessage = process.env.COMMIT_MESSAGE || safeGit(['log', '-1', '--pretty=%s']);
@@ -267,11 +367,32 @@ async function main() {
     process.env.BITBUCKET_BRANCH ||
     '';
 
-  const prMeta = await fetchGitHubPrMetadata({
+  let prMeta = await fetchGitHubPrMetadata({
     repository: process.env.GITHUB_REPOSITORY,
     commitSha,
     token: process.env.GITHUB_TOKEN,
   });
+
+  // Allow non-GitHub CI runners (GitLab, Bitbucket, Azure DevOps) to supply PR/review metadata via env vars.
+  if (!prMeta && process.env.GITCHAIN_REVIEWER_LOGIN) {
+    const rawState = String(process.env.GITCHAIN_REVIEW_STATE || 'APPROVED').toUpperCase();
+    prMeta = {
+      prNumber: Number(process.env.GITCHAIN_PR_NUMBER || 0),
+      prTitle: process.env.GITCHAIN_PR_TITLE || commitMessage,
+      prHeadShaAtMerge: process.env.GITCHAIN_PR_HEAD_SHA || commitSha,
+      prMergeSha: process.env.GITCHAIN_PR_MERGE_SHA || commitSha,
+      prMergedAtUtc: process.env.GITCHAIN_PR_MERGED_AT || new Date().toISOString(),
+      authorLogin: process.env.GITCHAIN_AUTHOR_LOGIN || process.env.GITLAB_USER_LOGIN || 'ci-author',
+      authorType: 'User',
+      reviewerLogin: process.env.GITCHAIN_REVIEWER_LOGIN,
+      reviewerType: 'User',
+      reviewState: ['APPROVED', 'CHANGES_REQUESTED', 'PENDING', 'NONE'].includes(rawState)
+        ? rawState
+        : 'NONE',
+      reviewedHeadSha: process.env.GITCHAIN_REVIEWED_SHA || commitSha,
+      reviewedAtUtc: process.env.GITCHAIN_REVIEWED_AT || '',
+    };
+  }
 
   const jiraIssueKey = extractJiraIssueKey({
     explicit: process.env.GITCHAIN_JIRA_ISSUE_KEY,
@@ -301,14 +422,20 @@ async function main() {
     repoFullName,
     commitSha,
     gitTreeSha,
+    approvedPrTreeSha,
     parentShas,
     jiraIssueKey,
     rollbackPlan:
       process.env.GITCHAIN_ROLLBACK_PLAN || 'Revert deployment to previous immutable release tag.',
     artifactDigest: process.env.GITCHAIN_ARTIFACT_DIGEST || '',
+    ciStatus: process.env.GITCHAIN_CI_STATUS || 'PASSED',
     deploymentId: deliveryId,
-    deployerId: process.env.GITCHAIN_DEPLOYER_ID || (process.env.GITHUB_ACTIONS ? 'github-actions' : 'ci-runner'),
-    deployerName: process.env.GITCHAIN_DEPLOYER_NAME || (process.env.GITHUB_ACTIONS ? 'GitHub Actions' : 'CI/CD Runner'),
+    deployerId:
+      process.env.GITCHAIN_DEPLOYER_ID ||
+      (process.env.GITHUB_ACTIONS ? 'github-actions' : 'ci-runner'),
+    deployerName:
+      process.env.GITCHAIN_DEPLOYER_NAME ||
+      (process.env.GITHUB_ACTIONS ? 'GitHub Actions' : 'CI/CD Runner'),
     nowIso: new Date().toISOString(),
     prMeta,
     commitMessage,
@@ -324,7 +451,9 @@ async function main() {
   }
 
   const res = await sendWithRetry({ url, secret, payload });
-  console.log(`gitchain-emit deliveryId=${deliveryId} issueKey=${jiraIssueKey} status=${res.status} attempts=${res.attempts} body=${res.body}`);
+  console.log(
+    `gitchain-emit deliveryId=${deliveryId} issueKey=${jiraIssueKey} status=${res.status} attempts=${res.attempts} body=${res.body}`
+  );
   writeGithubOutputs({
     delivery_id: deliveryId,
     http_status: res.status,

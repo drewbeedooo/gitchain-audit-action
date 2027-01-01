@@ -1,6 +1,6 @@
 {
   "name": "gitchain-audit-action",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Zero-dependency Node 24 GitHub Action & CLI emitting HMAC-SHA256 signed Git/PR/gitTreeSha deployment evidence to GitChain Audit for Jira Cloud.",
   "type": "module",
   "license": "MIT",

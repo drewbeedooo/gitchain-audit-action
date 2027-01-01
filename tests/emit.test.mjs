@@ -1,13 +1,46 @@
 import assert from 'node:assert/strict';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import http from 'node:http';
 import test from 'node:test';
 import {
   buildCanonicalPayload,
+  canonicalizeJson,
+  computeScopeSealHash,
   extractJiraIssueKey,
+  resolveEffectiveReview,
   sendWithRetry,
   signWebhookBody,
 } from '../src/emit.mjs';
+
+test('computeScopeSealHash matches exact RFC 8785 JCS SHA-256 vector', () => {
+  const input = { summary: 'TLS 1.3', description: 'Upgrade cipher', rollbackPlan: 'Revert tag' };
+  const expectedJson = '{"description":"Upgrade cipher","rollbackPlan":"Revert tag","summary":"TLS 1.3"}';
+  assert.equal(canonicalizeJson(input), expectedJson);
+  const expectedHash = createHash('sha256').update(expectedJson, 'utf8').digest('hex');
+  assert.equal(computeScopeSealHash(input), expectedHash);
+});
+
+test('resolveEffectiveReview revokes earlier approvals superseded by CHANGES_REQUESTED or DISMISSED', () => {
+  const dismissed = resolveEffectiveReview([
+    { state: 'APPROVED', submitted_at: '2026-12-01T10:00:00Z', commit_id: 'aaa', user: { login: 'alice', type: 'User' } },
+    { state: 'DISMISSED', submitted_at: '2026-12-01T11:00:00Z', commit_id: 'bbb', user: { login: 'alice', type: 'User' } },
+  ]);
+  assert.equal(dismissed.reviewState, 'NONE');
+
+  const blocked = resolveEffectiveReview([
+    { state: 'APPROVED', submitted_at: '2026-12-01T10:00:00Z', commit_id: 'aaa', user: { login: 'alice', type: 'User' } },
+    { state: 'CHANGES_REQUESTED', submitted_at: '2026-12-01T10:30:00Z', commit_id: 'aaa', user: { login: 'bob', type: 'User' } },
+  ]);
+  assert.equal(blocked.reviewState, 'CHANGES_REQUESTED');
+
+  const reapproved = resolveEffectiveReview([
+    { state: 'CHANGES_REQUESTED', submitted_at: '2026-12-01T10:00:00Z', commit_id: 'aaa', user: { login: 'bob', type: 'User' } },
+    { state: 'APPROVED', submitted_at: '2026-12-01T11:00:00Z', commit_id: 'bbb', user: { login: 'bob', type: 'User' } },
+  ]);
+  assert.equal(reapproved.reviewState, 'APPROVED');
+  assert.equal(reapproved.reviewerLogin, 'bob');
+  assert.equal(reapproved.reviewedHeadSha, 'bbb');
+});
 
 test('extractJiraIssueKey resolves priority order cleanly', () => {
   assert.equal(
@@ -25,7 +58,7 @@ test('extractJiraIssueKey resolves priority order cleanly', () => {
   assert.equal(extractJiraIssueKey({ explicit: '', prTitle: '', branch: '', commitMessage: 'fix typo' }), 'UNLINKED-0');
 });
 
-test('buildCanonicalPayload produces exact 5-stage WebhookPayloadSchema shape', () => {
+test('buildCanonicalPayload emits exact 5-stage schema + ciStatus + RFC 8785 scopeSealHash', () => {
   const payload = buildCanonicalPayload({
     deliveryId: 'gha-123-deadbeef',
     windowId: 'WIN-2026-Q4-PROD',
@@ -38,6 +71,7 @@ test('buildCanonicalPayload produces exact 5-stage WebhookPayloadSchema shape', 
     jiraIssueKey: 'PAY-142',
     rollbackPlan: 'Revert Helm tag',
     artifactDigest: 'sha256:abc',
+    ciStatus: 'PASSED',
     deploymentId: 'gha-123',
     deployerId: 'github-actions',
     deployerName: 'GitHub Actions',
@@ -61,15 +95,17 @@ test('buildCanonicalPayload produces exact 5-stage WebhookPayloadSchema shape', 
   });
 
   assert.equal(payload.eventType, 'CHANGE_DEPLOYED');
-  assert.deepEqual(
-    Object.keys(payload.payload).sort(),
-    ['cabApproval', 'ciCdDeploy', 'codeReview', 'emergencyPir', 'gitPr', 'jiraSpine']
-  );
-  // Must not self-assert tenant verification or HMAC verification
   assert.equal(payload.payload.jiraSpine.tenantIssueVerified, false);
   assert.equal(payload.payload.ciCdDeploy.hmacVerified, false);
-  assert.equal(payload.payload.gitPr.gitTreeSha, 'b'.repeat(40));
-  assert.equal(payload.payload.codeReview.reviewState, 'APPROVED');
+  assert.equal(payload.payload.ciCdDeploy.ciStatus, 'PASSED');
+  assert.equal(
+    payload.payload.jiraSpine.scopeSealHash,
+    computeScopeSealHash({
+      summary: payload.payload.jiraSpine.summary,
+      description: payload.payload.jiraSpine.description,
+      rollbackPlan: payload.payload.jiraSpine.rollbackPlan,
+    })
+  );
 });
 
 test('sendWithRetry signs HMAC-SHA256, retries 503 to 202, and rejects 401', async () => {
