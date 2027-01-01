@@ -1,0 +1,21 @@
+{
+  "name": "gitchain-audit-action",
+  "version": "1.0.0",
+  "description": "Zero-dependency Node 24 GitHub Action & CLI emitting HMAC-SHA256 signed Git/PR/gitTreeSha deployment evidence to GitChain Audit for Jira Cloud.",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://gitchainaudit.com/docs/cicd-blueprints/",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/drewbeedooo/gitchain-audit-action.git"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "gitchain-emit": "./src/emit.mjs"
+  },
+  "scripts": {
+    "test": "node --test tests/emit.test.mjs"
+  }
+}

@@ -1,0 +1,78 @@
+name: "GitChain Audit Evidence Emitter"
+description: "Emit HMAC-SHA256 signed Git commit, gitTreeSha, PR review, and deployment evidence to GitChain Audit (zero-egress Jira Cloud Forge app)."
+author: "GitChain Audit"
+branding:
+  icon: "shield"
+  color: "blue"
+
+inputs:
+  webtrigger-url:
+    description: "Static Web Trigger URL copied from the GitChain Audit Console in Jira Cloud."
+    required: true
+  webhook-secret:
+    description: "Shared HMAC-SHA256 secret (>=16 chars) stored in your CI secrets manager."
+    required: true
+  window-id:
+    description: "Release / audit window ID."
+    required: false
+    default: "WIN-2026-Q4-PROD"
+  environment:
+    description: "Deployment environment name."
+    required: false
+    default: "production"
+  change-category:
+    description: "Jira change category (STANDARD, NORMAL, or EMERGENCY)."
+    required: false
+    default: "STANDARD"
+  jira-issue-key:
+    description: "Optional explicit Jira issue key (auto-extracted from PR title, branch, or commit message if omitted)."
+    required: false
+    default: ""
+  artifact-digest:
+    description: "Optional OCI/container or build artifact SHA-256 digest."
+    required: false
+    default: ""
+  rollback-plan:
+    description: "Optional rollback plan reference."
+    required: false
+    default: "Revert deployment to previous immutable release tag."
+  github-token:
+    description: "Token used locally inside this runner to read PR and review metadata from the GitHub REST API."
+    required: false
+    default: ${{ github.token }}
+
+outputs:
+  delivery-id:
+    description: "Unique replay-deduplication deliveryId sent to GitChain Audit."
+    value: ${{ steps.emit.outputs.delivery_id }}
+  http-status:
+    description: "HTTP status code returned by the Forge Static Web Trigger."
+    value: ${{ steps.emit.outputs.http_status }}
+  jira-issue-key:
+    description: "Resolved Jira issue key included in the signed evidence event."
+    value: ${{ steps.emit.outputs.jira_issue_key }}
+  git-tree-sha:
+    description: "Git tree SHA (git rev-parse HEAD^{tree}) captured for cherry-pick/squash lineage."
+    value: ${{ steps.emit.outputs.git_tree_sha }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Node.js 24
+      uses: actions/setup-node@v4
+      with:
+        node-version: "24"
+    - name: Emit Signed GitChain Evidence
+      id: emit
+      shell: bash
+      env:
+        GITCHAIN_WEBTRIGGER_URL: ${{ inputs.webtrigger-url }}
+        GITCHAIN_WEBHOOK_SECRET: ${{ inputs.webhook-secret }}
+        GITCHAIN_WINDOW_ID: ${{ inputs.window-id }}
+        GITCHAIN_ENVIRONMENT: ${{ inputs.environment }}
+        GITCHAIN_CHANGE_CATEGORY: ${{ inputs.change-category }}
+        GITCHAIN_JIRA_ISSUE_KEY: ${{ inputs.jira-issue-key }}
+        GITCHAIN_ARTIFACT_DIGEST: ${{ inputs.artifact-digest }}
+        GITCHAIN_ROLLBACK_PLAN: ${{ inputs.rollback-plan }}
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: node "${{ github.action_path }}/src/emit.mjs"
