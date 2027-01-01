@@ -6,6 +6,22 @@ import { pathToFileURL } from 'node:url';
 
 const JIRA_KEY_RE = /\b([A-Z][A-Z0-9_]+-\d+)\b/;
 const VALID_CI_STATUSES = new Set(['PASSED', 'FAILED', 'SKIPPED', 'UNKNOWN']);
+const VALID_ACTOR_CLASSES = new Set(['HUMAN', 'BOT', 'SUPERVISED_AGENT', 'UNSUPERVISED_AGENT']);
+
+function fetchTimeoutSignal(ms = 15000) {
+  return typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+    ? AbortSignal.timeout(ms)
+    : undefined;
+}
+
+export function detectProviderPrefix(env = process.env) {
+  const explicit = String(env.GITCHAIN_PROVIDER || '').trim().toLowerCase().replace(/:$/, '');
+  if (explicit) return explicit;
+  if (env.GITLAB_CI) return 'gitlab';
+  if (env.BITBUCKET_BUILD_NUMBER) return 'bitbucket';
+  if (env.TF_BUILD) return 'ado';
+  return 'github';
+}
 
 function utf16Compare(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
@@ -131,14 +147,17 @@ async function fetchGitHubPrMetadata({ repository, commitSha, token, fetchFn = f
     Accept: 'application/vnd.github+json',
     Authorization: `Bearer ${token}`,
     'X-GitHub-Api-Version': '2022-11-28',
-    'User-Agent': 'gitchain-audit-action/1.0.1',
+    'User-Agent': 'gitchain-audit-action/1.1.0',
   };
   try {
     const prRes = await fetchFn(
       `https://api.github.com/repos/${repository}/commits/${commitSha}/pulls`,
-      { headers }
+      { headers, signal: fetchTimeoutSignal() }
     );
-    if (!prRes.ok) return null;
+    if (!prRes.ok) {
+      console.error(`gitchain-emit warn: GitHub pulls lookup failed status=${prRes.status}`);
+      return null;
+    }
     const prs = await prRes.json();
     if (!Array.isArray(prs) || prs.length === 0) return null;
     const pr = prs.find((p) => p.merged_at) ?? prs[0];
@@ -148,9 +167,12 @@ async function fetchGitHubPrMetadata({ repository, commitSha, token, fetchFn = f
     for (let page = 1; page <= 10; page++) {
       const revRes = await fetchFn(
         `https://api.github.com/repos/${repository}/pulls/${pr.number}/reviews?per_page=100&page=${page}`,
-        { headers }
+        { headers, signal: fetchTimeoutSignal() }
       );
-      if (!revRes.ok) break;
+      if (!revRes.ok) {
+        console.error(`gitchain-emit warn: GitHub reviews lookup failed page=${page} status=${revRes.status}`);
+        break;
+      }
       const chunk = await revRes.json();
       if (!Array.isArray(chunk) || chunk.length === 0) break;
       allReviews.push(...chunk);
@@ -168,7 +190,78 @@ async function fetchGitHubPrMetadata({ repository, commitSha, token, fetchFn = f
       authorType: String(pr.user?.type ?? 'User'),
       ...effective,
     };
-  } catch {
+  } catch (err) {
+    console.error(`gitchain-emit warn: GitHub API error=${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+export async function fetchGitLabMrMetadata({
+  apiBase = 'https://gitlab.com/api/v4',
+  projectId,
+  commitSha,
+  token,
+  isJobToken = false,
+  fetchFn = fetch,
+}) {
+  if (!projectId || !commitSha || !token) return null;
+  const base = String(apiBase).replace(/\/+$/, '');
+  const authHeader = isJobToken ? { 'JOB-TOKEN': token } : { 'PRIVATE-TOKEN': token };
+  const headers = {
+    Accept: 'application/json',
+    'User-Agent': 'gitchain-audit-action/1.1.0',
+    ...authHeader,
+  };
+  try {
+    const mrRes = await fetchFn(
+      `${base}/projects/${encodeURIComponent(String(projectId))}/repository/commits/${commitSha}/merge_requests`,
+      { headers, signal: fetchTimeoutSignal() }
+    );
+    if (!mrRes.ok) {
+      console.error(`gitchain-emit warn: GitLab MR lookup failed status=${mrRes.status}`);
+      return null;
+    }
+    const mrs = await mrRes.json();
+    if (!Array.isArray(mrs) || mrs.length === 0) return null;
+    const mr = mrs.find((m) => m.merged_at) ?? mrs[0];
+
+    let reviewerLogin = '';
+    let reviewState = 'NONE';
+    let reviewedHeadSha = '';
+    let reviewedAtUtc = '';
+    const appRes = await fetchFn(
+      `${base}/projects/${encodeURIComponent(String(projectId))}/merge_requests/${mr.iid}/approvals`,
+      { headers, signal: fetchTimeoutSignal() }
+    );
+    if (appRes.ok) {
+      const approvals = await appRes.json();
+      const first = Array.isArray(approvals?.approved_by) ? approvals.approved_by[0] : null;
+      if (first?.user?.username) {
+        reviewerLogin = String(first.user.username);
+        reviewState = 'APPROVED';
+        reviewedHeadSha = String(mr.sha || commitSha);
+        reviewedAtUtc = String(mr.merged_at || '');
+      }
+    } else {
+      console.error(`gitchain-emit warn: GitLab MR approvals lookup failed status=${appRes.status}`);
+    }
+
+    return {
+      prNumber: Number(mr.iid ?? 0),
+      prTitle: String(mr.title ?? ''),
+      prHeadShaAtMerge: String(mr.sha || commitSha),
+      prMergeSha: String(mr.merge_commit_sha || commitSha),
+      prMergedAtUtc: String(mr.merged_at || new Date().toISOString()),
+      authorLogin: String(mr.author?.username || 'unknown'),
+      authorType: 'User',
+      reviewerLogin,
+      reviewerType: 'User',
+      reviewState,
+      reviewedHeadSha,
+      reviewedAtUtc,
+    };
+  } catch (err) {
+    console.error(`gitchain-emit warn: GitLab API error=${err instanceof Error ? err.message : String(err)}`);
     return null;
   }
 }
@@ -194,6 +287,9 @@ export function buildCanonicalPayload({
   prMeta,
   commitMessage,
   authorLogin,
+  providerPrefix = 'github',
+  authorActorClassOverride,
+  reviewerActorClassOverride,
   cabApproverAccountId,
   cabApproverName,
   cabApprovedAtUtc,
@@ -206,11 +302,22 @@ export function buildCanonicalPayload({
   const issueNum = jiraIssueKey.includes('-') ? jiraIssueKey.split('-').pop() : '0';
   const mergedAt = prMeta?.prMergedAtUtc || nowIso;
   const resolvedAuthor = prMeta?.authorLogin || authorLogin || 'unknown';
-  const authorClass = prMeta?.authorType === 'Bot' ? 'BOT' : 'HUMAN';
-  const reviewerClass = prMeta?.reviewerType === 'Bot' ? 'BOT' : 'HUMAN';
+  const rawAuthorClass = String(authorActorClassOverride || '').toUpperCase();
+  const authorClass = VALID_ACTOR_CLASSES.has(rawAuthorClass)
+    ? rawAuthorClass
+    : prMeta?.authorType === 'Bot'
+      ? 'BOT'
+      : 'HUMAN';
+  const rawReviewerClass = String(reviewerActorClassOverride || '').toUpperCase();
+  const reviewerClass = VALID_ACTOR_CLASSES.has(rawReviewerClass)
+    ? rawReviewerClass
+    : prMeta?.reviewerType === 'Bot'
+      ? 'BOT'
+      : 'HUMAN';
   const normalizedCi = VALID_CI_STATUSES.has(String(ciStatus || '').toUpperCase())
     ? String(ciStatus).toUpperCase()
     : 'PASSED';
+  const prefix = String(providerPrefix || 'github').trim().toLowerCase().replace(/:$/, '') || 'github';
 
   return {
     deliveryId,
@@ -252,13 +359,13 @@ export function buildCanonicalPayload({
         prHeadShaAtMerge: prMeta?.prHeadShaAtMerge || commitSha,
         prMergeSha: prMeta?.prMergeSha || commitSha,
         prMergedAtUtc: mergedAt,
-        authorProviderId: `github:${resolvedAuthor}`,
+        authorProviderId: `${prefix}:${resolvedAuthor}`,
         authorCanonicalId: resolvedAuthor,
         authorDisplayName: resolvedAuthor,
         authorActorClass: authorClass,
       },
       codeReview: {
-        reviewerProviderId: prMeta?.reviewerLogin ? `github:${prMeta.reviewerLogin}` : '',
+        reviewerProviderId: prMeta?.reviewerLogin ? `${prefix}:${prMeta.reviewerLogin}` : '',
         reviewerCanonicalId: prMeta?.reviewerLogin || '',
         reviewerDisplayName: prMeta?.reviewerLogin || '',
         reviewerActorClass: reviewerClass,
@@ -309,6 +416,7 @@ export async function sendWithRetry({
         'x-gitchain-signature': signature,
       },
       body: rawBody,
+      signal: fetchTimeoutSignal(),
     });
     lastStatus = res.status;
     lastBody = await res.text();
@@ -373,9 +481,27 @@ async function main() {
     token: process.env.GITHUB_TOKEN,
   });
 
+  if (!prMeta && process.env.CI_PROJECT_ID && (process.env.GITLAB_TOKEN || process.env.CI_JOB_TOKEN)) {
+    prMeta = await fetchGitLabMrMetadata({
+      apiBase: process.env.CI_API_V4_URL || 'https://gitlab.com/api/v4',
+      projectId: process.env.CI_PROJECT_ID,
+      commitSha,
+      token: process.env.GITLAB_TOKEN || process.env.CI_JOB_TOKEN,
+      isJobToken: !process.env.GITLAB_TOKEN && Boolean(process.env.CI_JOB_TOKEN),
+    });
+  }
+
   // Allow non-GitHub CI runners (GitLab, Bitbucket, Azure DevOps) to supply PR/review metadata via env vars.
-  if (!prMeta && process.env.GITCHAIN_REVIEWER_LOGIN) {
-    const rawState = String(process.env.GITCHAIN_REVIEW_STATE || 'APPROVED').toUpperCase();
+  const hasManualPrEnv = Boolean(
+    process.env.GITCHAIN_REVIEWER_LOGIN ||
+      process.env.GITCHAIN_PR_NUMBER ||
+      process.env.GITCHAIN_PR_TITLE ||
+      process.env.GITCHAIN_AUTHOR_LOGIN
+  );
+  if (!prMeta && hasManualPrEnv) {
+    const rawState = String(
+      process.env.GITCHAIN_REVIEW_STATE || (process.env.GITCHAIN_REVIEWER_LOGIN ? 'APPROVED' : 'NONE')
+    ).toUpperCase();
     prMeta = {
       prNumber: Number(process.env.GITCHAIN_PR_NUMBER || 0),
       prTitle: process.env.GITCHAIN_PR_TITLE || commitMessage,
@@ -384,12 +510,12 @@ async function main() {
       prMergedAtUtc: process.env.GITCHAIN_PR_MERGED_AT || new Date().toISOString(),
       authorLogin: process.env.GITCHAIN_AUTHOR_LOGIN || process.env.GITLAB_USER_LOGIN || 'ci-author',
       authorType: 'User',
-      reviewerLogin: process.env.GITCHAIN_REVIEWER_LOGIN,
+      reviewerLogin: process.env.GITCHAIN_REVIEWER_LOGIN || '',
       reviewerType: 'User',
       reviewState: ['APPROVED', 'CHANGES_REQUESTED', 'PENDING', 'NONE'].includes(rawState)
         ? rawState
         : 'NONE',
-      reviewedHeadSha: process.env.GITCHAIN_REVIEWED_SHA || commitSha,
+      reviewedHeadSha: process.env.GITCHAIN_REVIEWED_SHA || (process.env.GITCHAIN_REVIEWER_LOGIN ? commitSha : ''),
       reviewedAtUtc: process.env.GITCHAIN_REVIEWED_AT || '',
     };
   }
@@ -401,13 +527,17 @@ async function main() {
     commitMessage,
   });
 
+  const environment = process.env.GITCHAIN_ENVIRONMENT || 'production';
+  const envSlug =
+    environment.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '').slice(0, 24) || 'prod';
   const runId =
     process.env.GITHUB_RUN_ID ||
     process.env.CI_PIPELINE_ID ||
     process.env.BITBUCKET_BUILD_NUMBER ||
     process.env.BUILD_BUILDID ||
     String(Date.now());
-  const deliveryId = process.env.DELIVERY_ID || `ci-${runId}-${commitSha.slice(0, 8)}`;
+  const deliveryId = process.env.DELIVERY_ID || `ci-${runId}-${envSlug}-${commitSha.slice(0, 8)}`;
+  const providerPrefix = detectProviderPrefix(process.env);
   const validCat = ['STANDARD', 'NORMAL', 'EMERGENCY'].includes(
     (process.env.GITCHAIN_CHANGE_CATEGORY || '').toUpperCase()
   )
@@ -417,7 +547,7 @@ async function main() {
   const payload = buildCanonicalPayload({
     deliveryId,
     windowId: process.env.GITCHAIN_WINDOW_ID || 'WIN-2026-Q4-PROD',
-    environment: process.env.GITCHAIN_ENVIRONMENT || 'production',
+    environment,
     changeCategory: validCat,
     repoFullName,
     commitSha,
@@ -425,8 +555,7 @@ async function main() {
     approvedPrTreeSha,
     parentShas,
     jiraIssueKey,
-    rollbackPlan:
-      process.env.GITCHAIN_ROLLBACK_PLAN || 'Revert deployment to previous immutable release tag.',
+    rollbackPlan: process.env.GITCHAIN_ROLLBACK_PLAN || '',
     artifactDigest: process.env.GITCHAIN_ARTIFACT_DIGEST || '',
     ciStatus: process.env.GITCHAIN_CI_STATUS || 'PASSED',
     deploymentId: deliveryId,
@@ -440,6 +569,9 @@ async function main() {
     prMeta,
     commitMessage,
     authorLogin: process.env.GITHUB_ACTOR || process.env.GITLAB_USER_LOGIN || 'ci-author',
+    providerPrefix,
+    authorActorClassOverride: process.env.GITCHAIN_AUTHOR_CLASS,
+    reviewerActorClassOverride: process.env.GITCHAIN_REVIEWER_CLASS,
     cabApproverAccountId: process.env.GITCHAIN_CAB_ACCOUNT_ID || '',
     cabApproverName: process.env.GITCHAIN_CAB_NAME || '',
     cabApprovedAtUtc: process.env.GITCHAIN_CAB_APPROVED_AT || '',

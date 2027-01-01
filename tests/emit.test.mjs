@@ -6,7 +6,9 @@ import {
   buildCanonicalPayload,
   canonicalizeJson,
   computeScopeSealHash,
+  detectProviderPrefix,
   extractJiraIssueKey,
+  fetchGitLabMrMetadata,
   resolveEffectiveReview,
   sendWithRetry,
   signWebhookBody,
@@ -170,4 +172,99 @@ test('sendWithRetry signs HMAC-SHA256, retries 503 to 202, and rejects 401', asy
   } finally {
     server.close();
   }
+});
+
+test('detectProviderPrefix handles explicit override and CI env vars', () => {
+  assert.equal(detectProviderPrefix({}), 'github');
+  assert.equal(detectProviderPrefix({ GITLAB_CI: 'true' }), 'gitlab');
+  assert.equal(detectProviderPrefix({ BITBUCKET_BUILD_NUMBER: '12' }), 'bitbucket');
+  assert.equal(detectProviderPrefix({ TF_BUILD: 'True' }), 'ado');
+  assert.equal(detectProviderPrefix({ GITLAB_CI: 'true', GITCHAIN_PROVIDER: 'GitHub:' }), 'github');
+});
+
+test('fetchGitLabMrMetadata resolves MR details and approver cleanly', async () => {
+  const calls = [];
+  const mockFetch = async (url, opts) => {
+    calls.push({ url, headers: opts.headers });
+    if (url.endsWith('/merge_requests')) {
+      return {
+        ok: true,
+        json: async () => [
+          {
+            iid: 88,
+            title: 'PAY-88: GitLab MR test',
+            sha: '1'.repeat(40),
+            merge_commit_sha: '2'.repeat(40),
+            merged_at: '2026-12-31T18:00:00Z',
+            author: { username: 'gl-alice' },
+          },
+        ],
+      };
+    }
+    return {
+      ok: true,
+      json: async () => ({ approved_by: [{ user: { username: 'gl-bob' } }] }),
+    };
+  };
+
+  const res = await fetchGitLabMrMetadata({
+    apiBase: 'https://gitlab.example.com/api/v4/',
+    projectId: 'acme/payments',
+    commitSha: '2'.repeat(40),
+    token: 'gl-secret-token',
+    isJobToken: false,
+    fetchFn: mockFetch,
+  });
+
+  assert.equal(res.prNumber, 88);
+  assert.equal(res.authorLogin, 'gl-alice');
+  assert.equal(res.reviewerLogin, 'gl-bob');
+  assert.equal(res.reviewState, 'APPROVED');
+  assert.equal(calls[0].headers['PRIVATE-TOKEN'], 'gl-secret-token');
+  assert.match(calls[0].url, /projects\/acme%2Fpayments\/repository\/commits/);
+});
+
+test('buildCanonicalPayload applies providerPrefix, actor class overrides, and leaves rollbackPlan empty when unset', () => {
+  const p = buildCanonicalPayload({
+    deliveryId: 'ci-99-staging-aaaaaaaa',
+    windowId: 'WIN-2026-Q4-PROD',
+    environment: 'staging',
+    changeCategory: 'STANDARD',
+    repoFullName: 'acme/core',
+    commitSha: 'a'.repeat(40),
+    gitTreeSha: 'b'.repeat(40),
+    parentShas: [],
+    jiraIssueKey: 'PAY-50',
+    rollbackPlan: '',
+    artifactDigest: 'sha256:xyz',
+    ciStatus: 'PASSED',
+    deploymentId: 'ci-99-staging-aaaaaaaa',
+    deployerId: 'gitlab-ci',
+    deployerName: 'GitLab CI',
+    nowIso: '2026-12-31T19:00:00.000Z',
+    prMeta: {
+      prNumber: 7,
+      prTitle: 'PAY-50: test',
+      prHeadShaAtMerge: 'a'.repeat(40),
+      prMergeSha: 'a'.repeat(40),
+      prMergedAtUtc: '2026-12-31T18:55:00.000Z',
+      authorLogin: 'alice',
+      authorType: 'User',
+      reviewerLogin: 'bob',
+      reviewerType: 'User',
+      reviewState: 'APPROVED',
+      reviewedHeadSha: 'a'.repeat(40),
+      reviewedAtUtc: '2026-12-31T18:50:00.000Z',
+    },
+    commitMessage: '',
+    authorLogin: 'alice',
+    providerPrefix: 'gitlab',
+    authorActorClassOverride: 'SUPERVISED_AGENT',
+    reviewerActorClassOverride: 'HUMAN',
+  });
+
+  assert.equal(p.payload.gitPr.authorProviderId, 'gitlab:alice');
+  assert.equal(p.payload.codeReview.reviewerProviderId, 'gitlab:bob');
+  assert.equal(p.payload.gitPr.authorActorClass, 'SUPERVISED_AGENT');
+  assert.equal(p.payload.jiraSpine.rollbackPlan, '');
 });

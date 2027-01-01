@@ -33,9 +33,17 @@ inputs:
     required: false
     default: ""
   rollback-plan:
-    description: "Optional rollback plan reference."
+    description: "Optional rollback plan reference (authoritative Jira Rollback Plan line takes precedence)."
     required: false
-    default: "Revert deployment to previous immutable release tag."
+    default: ""
+  ci-status:
+    description: "Automated CI test gate status (PASSED, FAILED, SKIPPED, or UNKNOWN)."
+    required: false
+    default: "PASSED"
+  delivery-id:
+    description: "Optional unique delivery ID for replay deduplication across multi-env pipelines."
+    required: false
+    default: ""
   github-token:
     description: "Token used locally inside this runner to read PR and review metadata from the GitHub REST API."
     required: false
@@ -74,5 +82,7 @@ runs:
         GITCHAIN_JIRA_ISSUE_KEY: ${{ inputs.jira-issue-key }}
         GITCHAIN_ARTIFACT_DIGEST: ${{ inputs.artifact-digest }}
         GITCHAIN_ROLLBACK_PLAN: ${{ inputs.rollback-plan }}
+        GITCHAIN_CI_STATUS: ${{ inputs.ci-status }}
+        DELIVERY_ID: ${{ inputs.delivery-id }}
         GITHUB_TOKEN: ${{ inputs.github-token }}
       run: node "${{ github.action_path }}/src/emit.mjs"

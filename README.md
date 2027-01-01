@@ -30,10 +30,16 @@ jobs:
           webtrigger-url: ${{ secrets.GITCHAIN_WEBTRIGGER_URL }}
           webhook-secret: ${{ secrets.GITCHAIN_WEBHOOK_SECRET }}
           window-id: WIN-2026-Q4-PROD
+          ci-status: PASSED
 ```
 
+*(Recommended for SOC 2 / enterprise repos: pin to the full 40-character release commit SHA instead of `@v1` — e.g. `drewbeedooo/gitchain-audit-action@<full-sha> # v1.1.0`.)*
+
 ## Non-GitHub CI (GitLab CI, Bitbucket Pipelines, Azure DevOps)
-Pin the downloaded `src/emit.mjs` with its published SHA-256 checksum (never run unverified remote scripts in pipelines holding secrets!) and pass PR/review metadata via env vars:
+Pin the downloaded `src/emit.mjs` with its published SHA-256 checksum (never run unverified remote scripts in pipelines holding secrets!).
+
+- **Native GitLab MR Fetching (`v1.1.0`):** When `CI_PROJECT_ID` and `GITLAB_TOKEN` (or `CI_JOB_TOKEN`) are set, `emit.mjs` automatically fetches the merged MR and approval list from GitLab REST v4 (`gitlab:<username>` prefix auto-detected!).
+- **Manual Env Fallback (Bitbucket, Azure DevOps, etc.):** Supply PR/review metadata via env vars (decoupled from `GITCHAIN_REVIEWER_LOGIN` in `v1.1.0`):
 
 ```bash
 GITCHAIN_PR_NUMBER="42" \
@@ -48,7 +54,7 @@ node emit.mjs
 ```
 
 ## Identity Mapping Prefix
-In the GitChain Audit Console (`identity-map`), map Git logins using the **`github:<login>`** prefix (e.g., `github:mchen-dev`) so `CTRL-04`/`CTRL-05` cross-system Segregation of Duties resolves accurately.
+In the GitChain Audit Console (`identity-map`), map Git logins using the auto-detected provider prefix (`github:<login>`, `gitlab:<login>`, `bitbucket:<login>`, or `ado:<login>` — matched case-insensitively in `v2.2.0`) so `CTRL-04`/`CTRL-05` cross-system Segregation of Duties resolves accurately.
 
 ## All Supported Environment Variables
 | Variable | Purpose |
@@ -62,9 +68,12 @@ In the GitChain Audit Console (`identity-map`), map Git logins using the **`gith
 | `GITCHAIN_CI_STATUS` | `PASSED` \| `FAILED` \| `SKIPPED` \| `UNKNOWN` (`CTRL-08`) |
 | `GITCHAIN_ARTIFACT_DIGEST` | Optional OCI/build SHA-256 digest (`CTRL-08`) |
 | `GITCHAIN_APPROVED_TREE_SHA` | Optional approved PR `gitTreeSha` override (`CTRL-06`) |
-| `GITCHAIN_ROLLBACK_PLAN` | Rollback plan reference |
+| `GITCHAIN_ROLLBACK_PLAN` | Rollback plan reference (defaults to empty `""` in `v1.1.0` so missing plans are never rubber-stamped) |
+| `GITCHAIN_PROVIDER` | Optional provider prefix override (`github`, `gitlab`, `bitbucket`, `ado`) |
+| `GITLAB_TOKEN` / `CI_JOB_TOKEN` | Enables native GitLab MR & approval fetching (`CI_API_V4_URL` + `CI_PROJECT_ID`) |
+| `GITCHAIN_AUTHOR_CLASS`, `GITCHAIN_REVIEWER_CLASS` | Optional actor class overrides (`HUMAN`, `BOT`, `SUPERVISED_AGENT`, `UNSUPERVISED_AGENT`) |
 | `GITCHAIN_REPO`, `GITCHAIN_DEPLOYER_ID`, `GITCHAIN_DEPLOYER_NAME` | Repo & deployer overrides |
-| `COMMIT_SHA`, `TREE_SHA`, `COMMIT_MESSAGE`, `DELIVERY_ID` | Git / delivery overrides |
+| `COMMIT_SHA`, `TREE_SHA`, `COMMIT_MESSAGE`, `DELIVERY_ID` | Git / delivery overrides (default `deliveryId` includes environment slug in `v1.1.0`) |
 | `GITCHAIN_CAB_ACCOUNT_ID`, `GITCHAIN_CAB_NAME`, `GITCHAIN_CAB_APPROVED_AT` | Optional CAB metadata (overridden by Forge Jira snapshot) |
 | `GITCHAIN_PR_NUMBER`, `GITCHAIN_PR_TITLE`, `GITCHAIN_PR_HEAD_SHA`, `GITCHAIN_PR_MERGE_SHA`, `GITCHAIN_PR_MERGED_AT`, `GITCHAIN_AUTHOR_LOGIN`, `GITCHAIN_REVIEWER_LOGIN`, `GITCHAIN_REVIEW_STATE`, `GITCHAIN_REVIEWED_SHA`, `GITCHAIN_REVIEWED_AT` | Non-GitHub CI PR/review metadata |
 
